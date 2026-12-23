@@ -69,8 +69,8 @@ To uninstall, remove the override and move or delete `dinput8.dll` and
   (`4096x460` and `4096x464`) are recognized. NVL text is proportionally inset by a
   dedicated vertex shader, while an ADV geometry shader moves complete
   speaker-name triangles onto the corrected nameplate without shearing glyphs.
-  My Merry Maybe's marker-less NVL layout is identified from its upper-screen
-  font geometry and receives the same proportional inset independently of ADV.
+  My Merry Maybe's marker-less NVL layout is identified from the engine's body
+  layout and receives the same proportional inset at every line height.
   Its duplicate background draws are corrected together while later effect
   passes that retain the same texture binding are left on their original shader.
   Save/load, configuration, gallery, backlog, title/map, and confirmation-dialog

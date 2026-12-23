@@ -187,6 +187,7 @@ std::atomic<ID3D11InputLayout*> g_nvlFontInputLayout{nullptr};
 std::atomic<ID3D11GeometryShader*> g_nativeNvlGeometryShader{nullptr};
 std::atomic<ID3D11GeometryShader*> g_advNameGeometryShader{nullptr};
 std::atomic<ID3D11GeometryShader*> g_maybeFontGeometryShader{nullptr};
+std::atomic<ID3D11GeometryShader*> g_maybeNvlFontGeometryShader{nullptr};
 std::atomic<ID3D11PixelShader*> g_textboxPixelShader{nullptr};
 std::atomic<ID3D11Buffer*> g_textboxStyleBuffer{nullptr};
 std::atomic<ID3D11PixelShader*> g_flatStoryPixelShader{nullptr};
@@ -1864,9 +1865,12 @@ void STDMETHODCALLTYPE HookDraw(ID3D11DeviceContext* context, UINT vertexCount, 
                TextureWidth(0).load() == 4096 && TextureHeight(0).load() == 7546) {
         const bool maybeGame = GetModuleHandleW(L"MyMerryMaybe_WIN_Master.dll") != nullptr;
         if (maybeGame) {
-            // Maybe does not emit May's 512x923 NVL marker. Its font geometry
-            // itself distinguishes upper-screen NVL from lower-screen ADV.
-            replacementGeometryShader = g_maybeFontGeometryShader.load(std::memory_order_acquire);
+            // Maybe does not emit May's 512x923 NVL marker, but its engine body
+            // layout is the same. Long NVL pages reach into the ADV rows, so
+            // glyph height alone cannot separate the two modes.
+            replacementGeometryShader = g_engineNvlLayout.load()
+                ? g_maybeNvlFontGeometryShader.load(std::memory_order_acquire)
+                : g_maybeFontGeometryShader.load(std::memory_order_acquire);
         } else if (UseMayNvlCorrection()) {
             if (g_nativeWindows) {
                 replacementGeometryShader = g_nativeNvlGeometryShader.load(std::memory_order_acquire);
@@ -2065,6 +2069,8 @@ public:
         g_advNameGeometryShader.store(nullptr, std::memory_order_release);
         g_maybeFontGeometryShader.store(nullptr, std::memory_order_release);
         SafeRelease(maybeFontGeometryShader_);
+        g_maybeNvlFontGeometryShader.store(nullptr, std::memory_order_release);
+        SafeRelease(maybeNvlFontGeometryShader_);
         SafeRelease(advNameGeometryShader_);
         SafeRelease(nvlFontVertexShader_);
         SafeRelease(backgroundVertexShader_);
@@ -2337,6 +2343,18 @@ void MaybeFontGS(triangle Output input[3], inout TriangleStream<Output> stream) 
         stream.Append(o);
     }
 }
+[maxvertexcount(3)]
+void MaybeNvlFontGS(triangle Output input[3], inout TriangleStream<Output> stream) {
+    float centreY = (input[0].position.y + input[1].position.y + input[2].position.y) / 3.0;
+    [unroll] for (uint i = 0; i < 3; ++i) {
+        Output o = input[i];
+        // Same title and prose placement as MaybeFontGS, but every row below
+        // the title is prose, including rows at the ADV textbox's height.
+        if (centreY > 0.80) o.position.x += 0.25;
+        else o.position.x = o.position.x * 0.85 - 0.016667;
+        stream.Append(o);
+    }
+}
 Texture2D image : register(t0);
 SamplerState imageSampler : register(s0);
 float4 PSMain(Output input) : SV_Target { return image.Sample(imageSampler, input.uv); }
@@ -2393,6 +2411,7 @@ float4 TextboxPS(Output input) : SV_Target {
         ID3DBlob* nvlFontVs = nullptr;
         ID3DBlob* advNameGs = nullptr;
         ID3DBlob* maybeFontGs = nullptr;
+        ID3DBlob* maybeNvlFontGs = nullptr;
         ID3DBlob* nativeNvlGs = nullptr;
         ID3DBlob* ps = nullptr;
         ID3DBlob* solidPs = nullptr;
@@ -2403,6 +2422,7 @@ float4 TextboxPS(Output input) : SV_Target {
             !CompileShader(shaderSource, "NvlFontVS", "vs_4_0", &nvlFontVs) ||
             !CompileShader(shaderSource, "AdvNameGS", "gs_4_0", &advNameGs) ||
             !CompileShader(shaderSource, "MaybeFontGS", "gs_4_0", &maybeFontGs) ||
+            !CompileShader(shaderSource, "MaybeNvlFontGS", "gs_4_0", &maybeNvlFontGs) ||
             !CompileShader(shaderSource, "PSMain", "ps_4_0", &ps) ||
             !CompileShader(shaderSource, "SolidPS", "ps_4_0", &solidPs) ||
             !CompileShader(shaderSource, "TextboxPS", "ps_4_0", &textboxPs) ||
@@ -2412,6 +2432,7 @@ float4 TextboxPS(Output input) : SV_Target {
             SafeRelease(nvlFontVs);
             SafeRelease(advNameGs);
             SafeRelease(maybeFontGs);
+            SafeRelease(maybeNvlFontGs);
             SafeRelease(ps);
             SafeRelease(solidPs);
             SafeRelease(textboxPs);
@@ -2445,6 +2466,10 @@ float4 TextboxPS(Output input) : SV_Target {
             result = device_->CreateGeometryShader(maybeFontGs->GetBufferPointer(), maybeFontGs->GetBufferSize(),
                                                    nullptr, &maybeFontGeometryShader_);
         }
+        if (SUCCEEDED(result)) {
+            result = device_->CreateGeometryShader(maybeNvlFontGs->GetBufferPointer(), maybeNvlFontGs->GetBufferSize(),
+                                                   nullptr, &maybeNvlFontGeometryShader_);
+        }
         // Optional experiment: failure must never prevent the established
         // fixed-quad correction or overlay from starting.
         if (SUCCEEDED(result) && CompileShader(shaderSource, "BackgroundMotionGS", "gs_4_0",
@@ -2474,6 +2499,7 @@ float4 TextboxPS(Output input) : SV_Target {
         SafeRelease(nvlFontVs);
         SafeRelease(advNameGs);
         SafeRelease(maybeFontGs);
+        SafeRelease(maybeNvlFontGs);
         SafeRelease(ps);
         SafeRelease(solidPs);
         SafeRelease(textboxPs);
@@ -2486,6 +2512,7 @@ float4 TextboxPS(Output input) : SV_Target {
         g_nativeNvlGeometryShader.store(nativeNvlGeometryShader_, std::memory_order_release);
         g_advNameGeometryShader.store(advNameGeometryShader_, std::memory_order_release);
         g_maybeFontGeometryShader.store(maybeFontGeometryShader_, std::memory_order_release);
+        g_maybeNvlFontGeometryShader.store(maybeNvlFontGeometryShader_, std::memory_order_release);
         g_textboxPixelShader.store(textboxPixelShader_, std::memory_order_release);
         g_flatStoryPixelShader.store(flatStoryPixelShader_, std::memory_order_release);
 
@@ -2772,6 +2799,7 @@ float4 TextboxPS(Output input) : SV_Target {
     ID3D11GeometryShader* nativeNvlGeometryShader_ = nullptr;
     ID3D11GeometryShader* advNameGeometryShader_ = nullptr;
     ID3D11GeometryShader* maybeFontGeometryShader_ = nullptr;
+    ID3D11GeometryShader* maybeNvlFontGeometryShader_ = nullptr;
     ID3D11PixelShader* pixelShader_ = nullptr;
     ID3D11PixelShader* solidPixelShader_ = nullptr;
     ID3D11PixelShader* textboxPixelShader_ = nullptr;
