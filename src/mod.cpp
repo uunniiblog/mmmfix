@@ -192,9 +192,20 @@ std::atomic<ID3D11PixelShader*> g_textboxPixelShader{nullptr};
 std::atomic<ID3D11Buffer*> g_textboxStyleBuffer{nullptr};
 std::atomic<ID3D11PixelShader*> g_flatStoryPixelShader{nullptr};
 std::atomic<ID3D11Buffer*> g_flatStoryViewportBuffer{nullptr};
+std::atomic<ID3D11PixelShader*> g_barMaskPixelShader{nullptr};
+std::atomic<ID3D11BlendState*> g_barBlendState{nullptr};
+std::atomic<ID3D11DepthStencilState*> g_barDepthState{nullptr};
+std::atomic<ID3D11RasterizerState*> g_barRasterizerState{nullptr};
+std::atomic<ID3D11GeometryShader*> g_pictureOverlayGeometryShader{nullptr};
+std::atomic<ID3D11SamplerState*> g_clampSampler{nullptr};
+// Identity only: the engine's ordinary textured-quad shaders, learned from the
+// message panel. Transitions and untextured fills use other shaders.
+std::atomic<ID3D11VertexShader*> g_plainQuadVertexShader{nullptr};
+std::atomic<ID3D11PixelShader*> g_plainQuadPixelShader{nullptr};
 const GUID kStoryTextureKindGuid = {0xf5292b6e, 0x620e, 0x4f92,
                                     {0xa1, 0x2b, 0xf2, 0xd3, 0xd7, 0x5e, 0x40, 0x16}};
-enum : UINT { kStoryTextureOther = 0, kStoryTextureWhite = 1, kStoryTexturePreframed = 2 };
+enum : UINT { kStoryTextureOther = 0, kStoryTextureWhite = 1, kStoryTexturePreframed = 2,
+              kStoryTextureOverlay = 3 };
 
 struct ContextHooks {
     std::atomic<void**> vtable{nullptr};
@@ -223,6 +234,32 @@ struct ContextHooks {
 };
 
 ContextHooks g_contextHooks[8];
+
+// Alpha record of the sprites drawn this frame, at render-target size. Screen
+// filters may then be removed from the black bars without cutting the sprites
+// that extend over them. Owned by the context that is recording the scene.
+struct BarCoverage {
+    std::mutex mutex;
+    ID3D11Device* device = nullptr; // Identity only; the texture holds a reference.
+    ID3D11Texture2D* texture = nullptr;
+    ID3D11RenderTargetView* target = nullptr;
+    ID3D11ShaderResourceView* view = nullptr;
+    UINT width = 0;
+    UINT height = 0;
+    ID3D11DeviceContext* recording = nullptr; // Identity only.
+    bool immediate = false;
+};
+BarCoverage g_barCoverage;
+
+void EndBarCoverage(ID3D11DeviceContext* context) {
+    std::lock_guard<std::mutex> lock(g_barCoverage.mutex);
+    if (g_barCoverage.recording == context) g_barCoverage.recording = nullptr;
+}
+
+void EndImmediateBarCoverage() {
+    std::lock_guard<std::mutex> lock(g_barCoverage.mutex);
+    if (g_barCoverage.immediate) g_barCoverage.recording = nullptr;
+}
 void HookContext(ID3D11DeviceContext* context);
 std::atomic<UINT> g_psTextureWidths[8]{};
 std::atomic<UINT> g_psTextureHeights[8]{};
@@ -664,16 +701,29 @@ UINT ClassifyStoryTexture(const D3D11_TEXTURE2D_DESC& desc, const void* source, 
         }
         return kStoryTextureWhite;
     }
+    // A picture-sized image with clearly translucent pixels is a vignette or
+    // similar overlay, unless it matches the pre-framed CG layout below.
+    // Ordinary backgrounds dip to alpha 222 in places; the flashback vignette
+    // spans 0-128. An all-zero image is only the engine clearing its upload.
+    auto otherOrOverlay = [&]() -> UINT {
+        UINT low = 255, high = 0;
+        for (UINT row = 0; row <= 12; ++row) for (UINT column = 0; column <= 16; ++column) {
+            const UINT alpha = pixel((desc.Width - 1) * column / 16, (desc.Height - 1) * row / 12)[3];
+            low = std::min(low, alpha);
+            high = std::max(high, alpha);
+        }
+        return low < 160 && high > 0 ? kStoryTextureOverlay : kStoryTextureOther;
+    };
     const UINT xs[] = {desc.Width / 32, desc.Width / 16,
                        desc.Width - desc.Width / 16, desc.Width - desc.Width / 32};
     const UINT ys[] = {desc.Height / 4, desc.Height / 2, desc.Height * 3 / 4};
     for (UINT y : ys) for (UINT x : xs) {
         const auto* p = pixel(x, y);
-        if (p[0] > 8 || p[1] > 8 || p[2] > 8) return kStoryTextureOther;
+        if (p[0] > 8 || p[1] > 8 || p[2] > 8) return otherOrOverlay();
     }
     const auto* middle = pixel(desc.Width / 2, desc.Height / 2);
     if (middle[0] < 32 && middle[1] < 32 && middle[2] < 32)
-        return kStoryTextureOther;
+        return otherOrOverlay();
     return kStoryTexturePreframed;
 }
 
@@ -683,6 +733,18 @@ void TagStoryTexture(ID3D11Resource* resource, const D3D11_TEXTURE2D_DESC& desc,
     const UINT kind = ClassifyStoryTexture(desc, source, rowPitch);
     resource->SetPrivateData(kStoryTextureKindGuid, sizeof(kind), &kind);
     static std::atomic<unsigned> logs{0};
+    static std::atomic<unsigned> overlayLogs{0};
+    if (g_logging.load() && kind == kStoryTextureOverlay && overlayLogs.load() < 48 && overlayLogs.fetch_add(1) < 48) {
+        UINT low = 255, high = 0, translucent = 0, samples = 0;
+        for (UINT y = 0; y < desc.Height; y += 15) for (UINT x = 0; x < desc.Width; x += 15) {
+            const UINT alpha = static_cast<const unsigned char*>(source)[static_cast<size_t>(y) * rowPitch + x * 4 + 3];
+            low = std::min(low, alpha);
+            high = std::max(high, alpha);
+            translucent += alpha < 250;
+            ++samples;
+        }
+        Log("Picture overlay alpha: min=%u max=%u translucent=%u/%u", low, high, translucent, samples);
+    }
     if (logs.fetch_add(1) < 32)
         Log("Story texture upload: via=%s size=%ux%u format=%u pitch=%u kind=%u",
             upload, desc.Width, desc.Height, static_cast<unsigned>(desc.Format), rowPitch, kind);
@@ -780,7 +842,10 @@ HRESULT STDMETHODCALLTYPE HookFinishCommandList(ID3D11DeviceContext* context, BO
     auto* hooks = FindContextHooks(context);
     if (!hooks || !hooks->finishCommandList) return E_FAIL;
     const HRESULT result = hooks->finishCommandList(context, restore, list);
-    if (SUCCEEDED(result)) {
+    // Wine keeps its Present-based scene resets. Only the sprite record must
+    // follow the command list, or a Present could erase it mid-recording.
+    if (SUCCEEDED(result)) EndBarCoverage(context);
+    if (SUCCEEDED(result) && g_nativeWindows) {
         SceneScope scope(context);
         g_backgroundCleared.store(false);
         g_lastBackgroundAdjusted.store(false);
@@ -1801,6 +1866,109 @@ bool UseMayNvlCorrection() {
     return g_engineNvlLayout.load();
 }
 
+void KeepFilterOffBars(ID3D11DeviceContext* context, ContextHooks* hooks, UINT indexCount,
+                       UINT startIndex, INT baseVertex, bool knownFilter = false);
+
+void LearnPlainQuadShaders(ID3D11DeviceContext* context, UINT vertexCount) {
+    if (g_internalDraw || !IsAdvTextboxAtlasDraw(context, vertexCount)) return;
+    ID3D11VertexShader* vertexShader = nullptr;
+    ID3D11PixelShader* pixelShader = nullptr;
+    context->VSGetShader(&vertexShader, nullptr, nullptr);
+    context->PSGetShader(&pixelShader, nullptr, nullptr);
+    // Untextured fills can inherit the panel's texture binding; the panel
+    // itself always has texture coordinates (36-byte vertices).
+    ID3D11Buffer* vertexBuffer = nullptr;
+    UINT stride = 0, offset = 0;
+    context->IAGetVertexBuffers(0, 1, &vertexBuffer, &stride, &offset);
+    if (stride == 36) {
+        g_plainQuadVertexShader.store(vertexShader);
+        g_plainQuadPixelShader.store(pixelShader);
+    }
+    SafeRelease(vertexBuffer);
+    SafeRelease(vertexShader);
+    SafeRelease(pixelShader);
+}
+
+bool StoryEffectPossible(UINT vertexCount, D3D11_PRIMITIVE_TOPOLOGY topology) {
+    return !g_internalDraw && static_cast<AspectMode>(g_aspectMode.load()) == AspectMode::Pillarbox &&
+           vertexCount == 4 && topology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP &&
+           StoryPillarboxActive() && !g_systemUiSeen.load() && StoryGameModuleLoaded();
+}
+
+// A further 4:3 image over the picture, such as a flashback vignette.
+bool IsPictureEffectDraw(ID3D11DeviceContext* context, UINT vertexCount, D3D11_PRIMITIVE_TOPOLOGY topology) {
+    // The first picture in a frame is the background, not an effect over it.
+    if (!StoryEffectPossible(vertexCount, topology) || !g_lastBackgroundAdjusted.load() ||
+        TextureWidth(0).load() != 1920 ||
+        TextureHeight(0).load() < 1439 || TextureHeight(0).load() > 1441) return false;
+    ID3D11Buffer* vertexBuffer = nullptr;
+    ID3D11VertexShader* vertexShader = nullptr;
+    ID3D11PixelShader* pixelShader = nullptr;
+    ID3D11GeometryShader* geometryShader = nullptr;
+    UINT stride = 0, offset = 0;
+    context->IAGetVertexBuffers(0, 1, &vertexBuffer, &stride, &offset);
+    context->VSGetShader(&vertexShader, nullptr, nullptr);
+    context->PSGetShader(&pixelShader, nullptr, nullptr);
+    context->GSGetShader(&geometryShader, nullptr, nullptr);
+    const bool plain = stride == 36 && vertexShader && !geometryShader &&
+        vertexShader == g_plainQuadVertexShader.load() && pixelShader == g_plainQuadPixelShader.load();
+    SafeRelease(vertexBuffer);
+    SafeRelease(vertexShader);
+    SafeRelease(pixelShader);
+    SafeRelease(geometryShader);
+    return plain;
+}
+
+// An untextured quad (position and colour only): a story fade or tint. Its
+// position is deliberately not checked. The CPU copy of the engine's streaming
+// vertex buffer can lag the draw, which let single transition frames through.
+// While the next scene loads, a fade can be the only draw in a frame, so this
+// relies on the persistent story state rather than on a background this frame.
+// The texture binding is whatever the previous draw left and means nothing.
+bool IsStoryFill(ID3D11DeviceContext* context, UINT vertexCount, D3D11_PRIMITIVE_TOPOLOGY topology) {
+    if (!StoryEffectPossible(vertexCount, topology)) return false;
+    ID3D11Buffer* vertexBuffer = nullptr;
+    UINT stride = 0, offset = 0;
+    context->IAGetVertexBuffers(0, 1, &vertexBuffer, &stride, &offset);
+    SafeRelease(vertexBuffer);
+    return stride == 28;
+}
+
+// Diagnostic: one line whenever the sequence of story draws differs from the
+// previous frame, so a single bad transition frame can be identified.
+std::mutex g_drawTraceMutex;
+std::string g_drawTrace;
+std::string g_previousDrawTrace;
+
+void TraceStoryDraw(ID3D11DeviceContext* context, char call, UINT count, const char* handling) {
+    if (g_internalDraw || !g_logging.load() || !g_backgroundMotionDiagnostics.load() ||
+        static_cast<AspectMode>(g_aspectMode.load()) != AspectMode::Pillarbox) return;
+    const UINT width = TextureWidth(0).load(), height = TextureHeight(0).load();
+    ID3D11Buffer* vertexBuffer = nullptr;
+    UINT stride = 0, offset = 0;
+    context->IAGetVertexBuffers(0, 1, &vertexBuffer, &stride, &offset);
+    SafeRelease(vertexBuffer);
+    if (width == 4096 && height == 7546 && stride != 28) return; // Glyphs change with every line.
+    char entry[80];
+    std::snprintf(entry, sizeof(entry), " %c%u/%u:%ux%u%s", call, call == 'I' && count != 6 ? 0 : count,
+                  stride, width, height, handling);
+    std::lock_guard<std::mutex> lock(g_drawTraceMutex);
+    if (g_drawTrace.size() < 700) g_drawTrace += entry;
+}
+
+void EndDrawTraceFrame() {
+    std::lock_guard<std::mutex> lock(g_drawTraceMutex);
+    static unsigned frame = 0, lines = 0;
+    ++frame;
+    if (g_drawTrace != g_previousDrawTrace && lines < 1500) {
+        ++lines;
+        Log("Draw trace frame=%u story=%d system=%d:%s", frame, g_storyPillarboxActive.load(),
+            g_systemUiSeen.load(), g_drawTrace.c_str());
+    }
+    g_previousDrawTrace.swap(g_drawTrace);
+    g_drawTrace.clear();
+}
+
 void STDMETHODCALLTYPE HookDraw(ID3D11DeviceContext* context, UINT vertexCount, UINT startVertex) {
     SceneScope sceneScope(context);
     LogSystemDialogDraw(context, "Draw", vertexCount, startVertex);
@@ -1822,16 +1990,42 @@ void STDMETHODCALLTYPE HookDraw(ID3D11DeviceContext* context, UINT vertexCount, 
     context->IAGetPrimitiveTopology(&topology);
     if (!g_internalDraw) LogBackgroundMotionGeometry(context, vertexCount, startVertex, topology);
     D3D11_VIEWPORT viewport{};
-    const bool flatStoryBackground = BeginFlatStoryBackgroundCorrection(
+    const bool solidFill = IsStoryFill(context, vertexCount, topology);
+    const bool flatStoryBackground = !solidFill && BeginFlatStoryBackgroundCorrection(
         context, vertexCount, topology, viewport);
     const bool alreadyFramedBackground = AlreadyFramedBackgroundQuad(context, vertexCount, startVertex, topology) ||
         (CandidateBackgroundSlot() >= 0 && StoryTextureKindBound(context) == kStoryTexturePreframed);
-    const bool backgroundCorrected = !flatStoryBackground &&
+    LearnPlainQuadShaders(context, vertexCount);
+    const bool pictureEffect = !flatStoryBackground && !alreadyFramedBackground &&
+                               IsPictureEffectDraw(context, vertexCount, topology);
+    // A translucent overlay keeps the full viewport so that it also covers
+    // sprite parts over the bars. Opaque images are confined to the picture.
+    const bool pictureOverlay = pictureEffect && g_pictureOverlayGeometryShader.load() &&
+                                g_clampSampler.load() && StoryTextureKindBound(context) == kStoryTextureOverlay;
+    const bool backgroundCorrected = !solidFill && !flatStoryBackground && !pictureOverlay &&
                                      BeginBackgroundCorrection(context, viewport, alreadyFramedBackground);
-    const bool uiCorrected = !flatStoryBackground && !backgroundCorrected &&
+    bool pictureConfined = false;
+    if (pictureEffect && !pictureOverlay && !backgroundCorrected && g_backgroundMotionGeometryShader.load()) {
+        UINT count = 1;
+        context->RSGetViewports(&count, &viewport);
+        const float pictureWidth = viewport.Height * (4.0f / 3.0f);
+        ContextHooks* viewportHooks = FindContextHooks(context);
+        if (count && viewport.Height > 0.0f && viewport.Width / viewport.Height >= 1.5f &&
+            viewportHooks && viewportHooks->rsSetViewports) {
+            D3D11_VIEWPORT confined = viewport;
+            confined.TopLeftX += (viewport.Width - pictureWidth) * 0.5f;
+            confined.Width = pictureWidth;
+            viewportHooks->rsSetViewports(context, 1, &confined);
+            pictureConfined = true;
+        }
+    }
+    const bool uiCorrected = !solidFill && !flatStoryBackground && !backgroundCorrected && !pictureConfined &&
                              BeginUiChromeCorrection(context, viewport,
                                  IsWideSystemPopupPanel(context, vertexCount, startVertex, topology));
-    const bool corrected = backgroundCorrected || uiCorrected;
+    const bool corrected = backgroundCorrected || uiCorrected || pictureConfined;
+    TraceStoryDraw(context, 'D', vertexCount, solidFill ? "=fill" : flatStoryBackground ? "=flat" :
+        pictureOverlay ? "=overlay" : pictureConfined ? "=picture" : backgroundCorrected ? "=bg" :
+        uiCorrected ? "=ui" : alreadyFramedBackground ? "=framed" : "");
     ContextHooks* hooks = FindContextHooks(context);
     if (!hooks || !hooks->draw) return;
     TextboxStyleScope textboxStyle(context, IsAdvTextboxAtlasDraw(context, vertexCount));
@@ -1860,7 +2054,7 @@ void STDMETHODCALLTYPE HookDraw(ID3D11DeviceContext* context, UINT vertexCount, 
         if (!replacementGeometryShader) {
             replacementVertexShader = g_backgroundVertexShader.load(std::memory_order_acquire);
         }
-    } else if (!g_internalDraw && StoryPillarboxActive() && !g_systemUiSeen.load() && vertexCount == 4 &&
+    } else if (!solidFill && !g_internalDraw && StoryPillarboxActive() && !g_systemUiSeen.load() && vertexCount == 4 &&
                topology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP &&
                TextureWidth(0).load() == 4096 && TextureHeight(0).load() == 7546) {
         const bool maybeGame = GetModuleHandleW(L"MyMerryMaybe_WIN_Master.dll") != nullptr;
@@ -1903,6 +2097,15 @@ void STDMETHODCALLTYPE HookDraw(ID3D11DeviceContext* context, UINT vertexCount, 
             }
         }
     }
+    if (pictureOverlay) replacementGeometryShader = g_pictureOverlayGeometryShader.load(std::memory_order_acquire);
+    else if (pictureConfined) replacementGeometryShader = g_backgroundMotionGeometryShader.load(std::memory_order_acquire);
+    ID3D11SamplerState* originalSampler = nullptr;
+    if (pictureOverlay) {
+        // Beyond the picture the overlay continues with its edge colour.
+        ID3D11SamplerState* clamp = g_clampSampler.load(std::memory_order_acquire);
+        context->PSGetSamplers(0, 1, &originalSampler);
+        context->PSSetSamplers(0, 1, &clamp);
+    }
     if (replacementVertexShader) {
         context->VSGetShader(&originalVertexShader, nullptr, nullptr);
         if (backgroundCorrected || (g_nativeWindows && replacementVertexShader == g_nvlFontVertexShader.load())) {
@@ -1933,35 +2136,12 @@ void STDMETHODCALLTYPE HookDraw(ID3D11DeviceContext* context, UINT vertexCount, 
         SafeRelease(originalVertexShader);
         SafeRelease(originalInputLayout);
     }
-    if (corrected) hooks->rsSetViewports(context, 1, &viewport);
-    if (g_nativeWindows) HookContext(context);
-}
-
-void STDMETHODCALLTYPE HookDrawIndexed(ID3D11DeviceContext* context, UINT indexCount,
-                                       UINT startIndex, INT baseVertex) {
-    SceneScope sceneScope(context);
-    LogSystemDialogDraw(context, "DrawIndexed", indexCount, static_cast<UINT>(baseVertex));
-    DiagnoseDraw(context, true, indexCount);
-    if (!g_internalDraw && g_overlayVisible.load() && g_lastBackgroundAdjusted.load() &&
-        CandidateBackgroundSlot() < 0) {
-        LogUiDraw(context, "DrawIndexed", indexCount);
-        LogUiGeometry(context);
+    if (pictureOverlay) {
+        context->PSSetSamplers(0, 1, &originalSampler);
+        SafeRelease(originalSampler);
     }
-    if (!g_internalDraw && CandidateBackgroundSlot() >= 0) {
-        LogCandidateDraw(context, "DrawIndexed", indexCount);
-    }
-    D3D11_VIEWPORT viewport{};
-    const bool backgroundCorrected = BeginBackgroundCorrection(context, viewport);
-    const bool uiCorrected = !backgroundCorrected && BeginUiChromeCorrection(context, viewport, false);
-    const bool corrected = backgroundCorrected || uiCorrected;
-    ContextHooks* hooks = FindContextHooks(context);
-    if (!hooks || !hooks->drawIndexed) return;
-    // The observed ADV panel is non-indexed. Avoid styling unrelated indexed
-    // meschip elements until their geometry can be classified independently.
-    TextboxStyleScope textboxStyle(context, false);
-    if (g_nativeWindows) HookContext(context);
-    hooks->drawIndexed(context, indexCount, startIndex, baseVertex);
     if (corrected) hooks->rsSetViewports(context, 1, &viewport);
+    else if (pictureOverlay || solidFill) KeepFilterOffBars(context, hooks, 0, 0, 0, true);
     if (g_nativeWindows) HookContext(context);
 }
 
@@ -2029,6 +2209,196 @@ struct PipelineBackup {
     }
 };
 
+void ReleaseBarCoverageLocked() {
+    SafeRelease(g_barCoverage.view);
+    SafeRelease(g_barCoverage.target);
+    SafeRelease(g_barCoverage.texture);
+    g_barCoverage.device = nullptr;
+    g_barCoverage.recording = nullptr;
+    g_barCoverage.width = g_barCoverage.height = 0;
+}
+
+void ReleaseBarCoverage() {
+    std::lock_guard<std::mutex> lock(g_barCoverage.mutex);
+    ReleaseBarCoverageLocked();
+}
+
+// Return a coverage texture matching the target, cleared at its first use in
+// each recording. The caller holds the coverage mutex.
+bool PrepareBarCoverageLocked(ID3D11DeviceContext* context, UINT width, UINT height) {
+    BarCoverage& coverage = g_barCoverage;
+    ID3D11Device* device = nullptr;
+    context->GetDevice(&device);
+    if (!device) return false;
+    if (coverage.device != device || coverage.width != width || coverage.height != height) {
+        ReleaseBarCoverageLocked();
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = width;
+        desc.Height = height;
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        // Bypass our own hook, which enlarges 1920x1080 engine targets.
+        HRESULT result = g_originalCreateTexture2D
+            ? g_originalCreateTexture2D(device, &desc, nullptr, &coverage.texture)
+            : device->CreateTexture2D(&desc, nullptr, &coverage.texture);
+        if (SUCCEEDED(result)) result = device->CreateRenderTargetView(coverage.texture, nullptr, &coverage.target);
+        if (SUCCEEDED(result)) result = device->CreateShaderResourceView(coverage.texture, nullptr, &coverage.view);
+        static std::atomic<unsigned> logs{0};
+        if (logs.fetch_add(1) < 16)
+            Log("Bar coverage target: %ux%u result=0x%08lx", width, height, static_cast<unsigned long>(result));
+        if (FAILED(result)) {
+            ReleaseBarCoverageLocked();
+            device->Release();
+            return false;
+        }
+        coverage.device = device;
+        coverage.width = width;
+        coverage.height = height;
+    }
+    device->Release();
+    if (coverage.recording != context) {
+        constexpr float empty[4]{};
+        context->ClearRenderTargetView(coverage.target, empty);
+        coverage.recording = context;
+        coverage.immediate = context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE;
+    }
+    return true;
+}
+
+// The game's full-screen colour filters are uploaded 1920x1080 images drawn as
+// one indexed quad. A render-target composite of the same size is not a filter.
+bool IsScreenFilterDraw(ID3D11DeviceContext* context, UINT indexCount) {
+    if (indexCount != 6 || TextureWidth(0).load() != 1920 || TextureHeight(0).load() != 1080) return false;
+    ID3D11ShaderResourceView* view = nullptr;
+    context->PSGetShaderResources(0, 1, &view);
+    ID3D11Resource* resource = nullptr;
+    if (view) view->GetResource(&resource);
+    ID3D11Texture2D* texture = nullptr;
+    if (resource) resource->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&texture));
+    D3D11_TEXTURE2D_DESC desc{};
+    if (texture) texture->GetDesc(&desc);
+    const bool uploaded = texture && !(desc.BindFlags & D3D11_BIND_RENDER_TARGET);
+    SafeRelease(texture);
+    SafeRelease(resource);
+    SafeRelease(view);
+    return uploaded;
+}
+
+// Run after each indexed story draw and each known filter. Sprites are drawn a second time into the
+// coverage record; after a filter, bar pixels without a sprite return to black.
+// This needs no knowledge of the filter's colour, animation, or blend mode.
+void KeepFilterOffBars(ID3D11DeviceContext* context, ContextHooks* hooks, UINT indexCount,
+                       UINT startIndex, INT baseVertex, bool knownFilter) {
+    if (g_internalDraw || !g_spritesOverPillarbox.load() || !StoryPillarboxActive() ||
+        g_systemUiSeen.load() || !StoryGameModuleLoaded()) return;
+    ID3D11PixelShader* maskShader = g_barMaskPixelShader.load(std::memory_order_acquire);
+    ID3D11VertexShader* maskVertexShader = g_backgroundVertexShader.load(std::memory_order_acquire);
+    ID3D11BlendState* blend = g_barBlendState.load(std::memory_order_acquire);
+    ID3D11DepthStencilState* depth = g_barDepthState.load(std::memory_order_acquire);
+    ID3D11RasterizerState* raster = g_barRasterizerState.load(std::memory_order_acquire);
+    ID3D11Buffer* bounds = g_flatStoryViewportBuffer.load(std::memory_order_acquire);
+    if (!maskShader || !maskVertexShader || !blend || !depth || !raster || !bounds) return;
+
+    UINT viewportCount = 1;
+    D3D11_VIEWPORT viewport{};
+    context->RSGetViewports(&viewportCount, &viewport);
+    if (!viewportCount || viewport.Height <= 0.0f || viewport.Width / viewport.Height < 1.5f) return;
+    PipelineBackup backup(context);
+    UINT width = 0, height = 0;
+    if (backup.renderTarget) {
+        ID3D11Resource* resource = nullptr;
+        ID3D11Texture2D* texture = nullptr;
+        backup.renderTarget->GetResource(&resource);
+        if (resource) resource->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&texture));
+        if (texture) {
+            D3D11_TEXTURE2D_DESC desc{};
+            texture->GetDesc(&desc);
+            width = desc.Width;
+            height = desc.Height;
+        }
+        SafeRelease(texture);
+        SafeRelease(resource);
+    }
+    // Coverage is addressed by target pixel, so accept only full-target draws.
+    if (!width || viewport.TopLeftX != 0.0f || viewport.TopLeftY != 0.0f ||
+        viewport.Width != static_cast<float>(width) || viewport.Height != static_cast<float>(height)) return;
+    const bool filter = knownFilter || IsScreenFilterDraw(context, indexCount);
+
+    std::lock_guard<std::mutex> lock(g_barCoverage.mutex);
+    if (!PrepareBarCoverageLocked(context, width, height)) return;
+    g_internalDraw = true;
+    if (!filter) {
+        context->OMSetRenderTargets(1, &g_barCoverage.target, nullptr);
+        context->OMSetBlendState(blend, nullptr, 0xffffffff);
+        if (g_nativeWindows) HookContext(context);
+        hooks->drawIndexed(context, indexCount, startIndex, baseVertex);
+        backup.Restore(context);
+    } else {
+        ID3D11GeometryShader* geometryShader = nullptr;
+        ID3D11Buffer* originalBounds = nullptr;
+        context->GSGetShader(&geometryShader, nullptr, nullptr);
+        context->PSGetConstantBuffers(8, 1, &originalBounds);
+        const float values[4]{viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height};
+        context->UpdateSubresource(bounds, 0, nullptr, values, 0, 0);
+        context->OMSetRenderTargets(1, &backup.renderTarget, nullptr);
+        context->OMSetBlendState(blend, nullptr, 0xffffffff);
+        context->OMSetDepthStencilState(depth, 0);
+        context->RSSetState(raster);
+        context->IASetInputLayout(nullptr);
+        context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+        context->VSSetShader(maskVertexShader, nullptr, 0);
+        context->GSSetShader(nullptr, nullptr, 0);
+        context->PSSetShader(maskShader, nullptr, 0);
+        context->PSSetConstantBuffers(8, 1, &bounds);
+        context->PSSetShaderResources(0, 1, &g_barCoverage.view);
+        if (g_nativeWindows) HookContext(context);
+        hooks->draw(context, 4, 0);
+        // Unbind the record before a later sprite pass renders into it.
+        backup.Restore(context);
+        context->GSSetShader(geometryShader, nullptr, 0);
+        context->PSSetConstantBuffers(8, 1, &originalBounds);
+        SafeRelease(geometryShader);
+        SafeRelease(originalBounds);
+        static std::atomic<unsigned> logs{0};
+        if (logs.fetch_add(1) < 8) Log("Screen filter kept off the 4:3 bars: target=%ux%u", width, height);
+    }
+    g_internalDraw = false;
+}
+
+void STDMETHODCALLTYPE HookDrawIndexed(ID3D11DeviceContext* context, UINT indexCount,
+                                       UINT startIndex, INT baseVertex) {
+    SceneScope sceneScope(context);
+    LogSystemDialogDraw(context, "DrawIndexed", indexCount, static_cast<UINT>(baseVertex));
+    DiagnoseDraw(context, true, indexCount);
+    if (!g_internalDraw && g_overlayVisible.load() && g_lastBackgroundAdjusted.load() &&
+        CandidateBackgroundSlot() < 0) {
+        LogUiDraw(context, "DrawIndexed", indexCount);
+        LogUiGeometry(context);
+    }
+    if (!g_internalDraw && CandidateBackgroundSlot() >= 0) {
+        LogCandidateDraw(context, "DrawIndexed", indexCount);
+    }
+    D3D11_VIEWPORT viewport{};
+    const bool backgroundCorrected = BeginBackgroundCorrection(context, viewport);
+    const bool uiCorrected = !backgroundCorrected && BeginUiChromeCorrection(context, viewport, false);
+    const bool corrected = backgroundCorrected || uiCorrected;
+    TraceStoryDraw(context, 'I', indexCount, corrected ? "=ui" : "");
+    ContextHooks* hooks = FindContextHooks(context);
+    if (!hooks || !hooks->drawIndexed) return;
+    // The observed ADV panel is non-indexed. Avoid styling unrelated indexed
+    // meschip elements until their geometry can be classified independently.
+    TextboxStyleScope textboxStyle(context, false);
+    if (g_nativeWindows) HookContext(context);
+    hooks->drawIndexed(context, indexCount, startIndex, baseVertex);
+    if (corrected) hooks->rsSetViewports(context, 1, &viewport);
+    else KeepFilterOffBars(context, hooks, indexCount, startIndex, baseVertex);
+    if (g_nativeWindows) HookContext(context);
+}
+
 class OverlayRenderer {
 public:
     ~OverlayRenderer() { ReleaseAll(); }
@@ -2045,7 +2415,18 @@ public:
         SafeRelease(panelView_);
         SafeRelease(panelTexture_);
         SafeRelease(constantBuffer_);
+        g_pictureOverlayGeometryShader.store(nullptr, std::memory_order_release);
+        g_clampSampler.store(nullptr, std::memory_order_release);
+        g_plainQuadVertexShader.store(nullptr);
+        g_plainQuadPixelShader.store(nullptr);
+        SafeRelease(pictureOverlayGeometryShader_);
         SafeRelease(sampler_);
+        g_barMaskPixelShader.store(nullptr, std::memory_order_release);
+        g_barBlendState.store(nullptr, std::memory_order_release);
+        g_barDepthState.store(nullptr, std::memory_order_release);
+        g_barRasterizerState.store(nullptr, std::memory_order_release);
+        ReleaseBarCoverage();
+        SafeRelease(barMaskPixelShader_);
         SafeRelease(blendState_);
         SafeRelease(depthState_);
         SafeRelease(rasterizerState_);
@@ -2274,6 +2655,21 @@ void BackgroundMotionGS(triangle Output input[3], inout TriangleStream<Output> s
         stream.Append(o);
     }
 }
+[maxvertexcount(3)]
+void PictureOverlayGS(triangle Output input[3], inout TriangleStream<Output> stream) {
+    // Fit a 4:3 overlay to the centred picture while leaving its quad at full
+    // screen width: texture coordinates run past 0..1 over the bars.
+    float2 uvMin = min(input[0].uv, min(input[1].uv, input[2].uv));
+    float2 uvMax = max(input[0].uv, max(input[1].uv, input[2].uv));
+    float uvRatio = (uvMax.y - uvMin.y) / max(uvMax.x - uvMin.x, 0.0001);
+    bool uvCropped = uvRatio > 0.38 && uvRatio < 0.82;
+    [unroll] for (uint i = 0; i < 3; ++i) {
+        Output o = input[i];
+        o.uv.x = 0.5 + (o.uv.x - 0.5) * (4.0 / 3.0);
+        if (uvCropped) o.uv.y = 0.5 + (o.uv.y - 0.5) * (4.0 / 3.0);
+        stream.Append(o);
+    }
+}
 struct FontInput {
     float3 position : POSITION0;
     float4 color : COLOR0;
@@ -2365,6 +2761,16 @@ float4 FlatStoryPS(Output input) : SV_Target {
     float right = flatStoryViewport.x + flatStoryViewport.z - barWidth;
     if (input.position.x < left || input.position.x >= right) return float4(0, 0, 0, 1);
     return image.Sample(imageSampler, input.uv) * input.color;
+}
+float4 BarMaskPS(Output input) : SV_Target {
+    // Black out bar pixels no sprite has touched. The steep ramp keeps faint
+    // sprite edges and fades from being darkened a second time.
+    float barWidth = (flatStoryViewport.z - flatStoryViewport.w * (4.0 / 3.0)) * 0.5;
+    float left = flatStoryViewport.x + barWidth;
+    float right = flatStoryViewport.x + flatStoryViewport.z - barWidth;
+    if (input.position.x >= left && input.position.x < right) discard;
+    float covered = image.Load(int3(input.position.xy, 0)).a;
+    return float4(0, 0, 0, 1.0 - saturate(covered * 8.0));
 }
 float4 TextboxPS(Output input) : SV_Target {
     // Both games keep all four active/inactive AUTO and SKIP button images
@@ -2483,6 +2889,15 @@ float4 TextboxPS(Output input) : SV_Target {
             }
         }
         Log("Background motion geometry shader ready=%d", backgroundMotionGeometryShader_ != nullptr);
+        ID3DBlob* barMaskPs = nullptr;
+        if (SUCCEEDED(result) && CompileShader(shaderSource, "BarMaskPS", "ps_4_0", &barMaskPs))
+            device_->CreatePixelShader(barMaskPs->GetBufferPointer(), barMaskPs->GetBufferSize(), nullptr, &barMaskPixelShader_);
+        SafeRelease(barMaskPs);
+        ID3DBlob* pictureOverlayGs = nullptr;
+        if (SUCCEEDED(result) && CompileShader(shaderSource, "PictureOverlayGS", "gs_4_0", &pictureOverlayGs))
+            device_->CreateGeometryShader(pictureOverlayGs->GetBufferPointer(), pictureOverlayGs->GetBufferSize(), nullptr, &pictureOverlayGeometryShader_);
+        SafeRelease(pictureOverlayGs);
+        Log("Bar mask pixel shader ready=%d", barMaskPixelShader_ != nullptr);
         if (SUCCEEDED(result) && g_nativeWindows) {
             if (!CompileShader(shaderSource, "NativeNvlGS", "gs_4_0", &nativeNvlGs)) result = E_FAIL;
             else result = device_->CreateGeometryShader(nativeNvlGs->GetBufferPointer(), nativeNvlGs->GetBufferSize(),
@@ -2565,6 +2980,12 @@ float4 TextboxPS(Output input) : SV_Target {
         rasterDesc.CullMode = D3D11_CULL_NONE;
         rasterDesc.DepthClipEnable = TRUE;
         if (FAILED(device_->CreateRasterizerState(&rasterDesc, &rasterizerState_))) return false;
+        g_barBlendState.store(blendState_, std::memory_order_release);
+        g_barDepthState.store(depthState_, std::memory_order_release);
+        g_barRasterizerState.store(rasterizerState_, std::memory_order_release);
+        g_barMaskPixelShader.store(barMaskPixelShader_, std::memory_order_release);
+        g_clampSampler.store(sampler_, std::memory_order_release);
+        g_pictureOverlayGeometryShader.store(pictureOverlayGeometryShader_, std::memory_order_release);
         return CreatePanelResources();
     }
 
@@ -2804,6 +3225,8 @@ float4 TextboxPS(Output input) : SV_Target {
     ID3D11PixelShader* solidPixelShader_ = nullptr;
     ID3D11PixelShader* textboxPixelShader_ = nullptr;
     ID3D11PixelShader* flatStoryPixelShader_ = nullptr;
+    ID3D11PixelShader* barMaskPixelShader_ = nullptr;
+    ID3D11GeometryShader* pictureOverlayGeometryShader_ = nullptr;
     ID3D11Buffer* constantBuffer_ = nullptr;
     ID3D11Buffer* textboxStyleBuffer_ = nullptr;
     ID3D11Buffer* flatStoryViewportBuffer_ = nullptr;
@@ -3129,7 +3552,7 @@ void HookContext(ID3D11DeviceContext* context) {
     const bool copyRegion = refresh(46, HookCopySubresourceRegion, entry->copySubresourceRegion);
     const bool copyResource = refresh(47, HookCopyResource, entry->copyResource);
     const bool uploads = refresh(48, HookUpdateSubresource, entry->updateSubresource);
-    if (g_nativeWindows) refresh(114, HookFinishCommandList, entry->finishCommandList);
+    refresh(114, HookFinishCommandList, entry->finishCommandList);
     if (g_nativeWindows) {
         refresh(11, HookVSSetShader, entry->vsSetShader);
         refresh(17, HookIASetInputLayout, entry->iaSetInputLayout);
@@ -3314,9 +3737,11 @@ HRESULT STDMETHODCALLTYPE HookPresent(IDXGISwapChain* swapChain, UINT interval, 
         SafeRelease(context);
         SafeRelease(device);
     }
+    EndDrawTraceFrame();
     g_renderer.Render(swapChain);
     g_backgroundCleared.store(false);
     const HRESULT result = g_originalPresent(swapChain, interval, flags);
+    EndImmediateBarCoverage();
     g_lastBackgroundAdjusted.store(false);
     g_lastUiChromeAdjusted.store(false);
     g_lastTextAdjusted.store(false);
