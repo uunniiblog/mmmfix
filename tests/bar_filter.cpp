@@ -341,6 +341,139 @@ int main() {
         };
         for (auto* stale : {background, panel, font, sprite, filter}) CHECK(fillOnly(stale));
 
+        // Sun ray: a slanted strip starting over the left bar and a sprite
+        // reaching into it. Positions follow the game's logged geometry, but the
+        // strip is wider so that it can be sampled.
+        ID3D11ShaderResourceView* rayTexture = Texture(512, 923, 0x80ffffff);
+        auto rays = [&](float u0, float u1, bool mirrored) {
+            const float m = mirrored ? -1.0f : 1.0f;
+            const float strip[4][4] = {{-1.275f, 1.08f, u0, 0.00217f}, {-0.573f, -1.08f, u0, 0.99675f},
+                                       {-1.075f, 1.08f, u1, 0.00217f}, {-0.373f, -1.08f, u1, 0.99675f}};
+            float ray[36];
+            for (int i = 0; i < 4; ++i) {
+                const float v[9]{strip[i][0] * m, strip[i][1], 0, 1, 1, 1, 1, strip[i][2], strip[i][3]};
+                std::memcpy(ray + i * 9, v, sizeof(v));
+            }
+            const float black4[4]{0, 0, 0, 1};
+            const D3D11_VIEWPORT viewport{0, 0, W, H, 0, 1};
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            CHECK(SUCCEEDED(deferred->Map(effectVb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)));
+            std::memcpy(mapped.pData, ray, sizeof(ray));
+            deferred->Unmap(effectVb, 0);
+            deferred->ClearRenderTargetView(targetView, black4);
+            deferred->OMSetRenderTargets(1, &targetView, nullptr);
+            deferred->RSSetViewports(1, &viewport);
+            deferred->RSSetState(renderer->rasterizerState_);
+            deferred->OMSetBlendState(renderer->blendState_, nullptr, 0xffffffff);
+            deferred->OMSetDepthStencilState(renderer->depthState_, 0);
+            deferred->PSSetSamplers(0, 1, &renderer->sampler_);
+            UINT stride = 8, offset = 0;
+            deferred->PSSetShaderResources(0, 1, &sprite);
+            deferred->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            deferred->IASetInputLayout(layout);
+            deferred->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
+            deferred->IASetIndexBuffer(ib, DXGI_FORMAT_R16_UINT, 0);
+            deferred->VSSetShader(vs, nullptr, 0);
+            deferred->PSSetShader(ps, nullptr, 0);
+            deferred->DrawIndexed(6, 0, 4);
+            stride = 36;
+            deferred->PSSetShaderResources(0, 1, &rayTexture);
+            deferred->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            deferred->IASetInputLayout(plainLayout);
+            deferred->IASetVertexBuffers(0, 1, &effectVb, &stride, &offset);
+            deferred->VSSetShader(plainVs, nullptr, 0);
+            deferred->PSSetShader(plainPs, nullptr, 0);
+            deferred->Draw(4, 0);
+            ID3D11CommandList* list = nullptr;
+            CHECK(SUCCEEDED(deferred->FinishCommandList(FALSE, &list)));
+            immediate->ExecuteCommandList(list, FALSE);
+            list->Release();
+            g_backgroundCleared.store(false); g_lastBackgroundAdjusted.store(false);
+            g_messageUiSeen.store(false); g_frameBackgroundVertexShader.store(nullptr);
+            immediate->CopyResource(readback, target);
+            D3D11_MAPPED_SUBRESOURCE read{};
+            CHECK(SUCCEEDED(immediate->Map(readback, 0, D3D11_MAP_READ, 0, &read)));
+            auto at = [&](UINT x, UINT y) {
+                const auto* p = static_cast<const BYTE*>(read.pData) + y * read.RowPitch + (mirrored ? W - 1 - x : x) * 4;
+                return Pixel{p[0], p[1], p[2]};
+            };
+            // The moved strip spans about x=36..228 at y=60, 139..331 at y=240,
+            // 174..366 at y=300 (over the sprite) and 579..771 at y=1000, where
+            // it would have been at 339..531.
+            std::array<Pixel, 5> out{at(100, 60), at(200, 240), at(400, 1000), at(650, 1000), at(200, 300)};
+            immediate->Unmap(readback, 0);
+            for (auto& p : out) std::printf("[%d,%d,%d] ", p[0], p[1], p[2]);
+            std::puts("(rays)");
+            return out;
+        };
+        g_storyPillarboxActive.store(true);
+        const Pixel lit{128, 128, 128};
+        auto y = rays(0.51953f, 0.70703f, false);
+        CHECK(y[0] == black && y[1] == black);        // nothing on the bar
+        CHECK(y[2] == black && close(y[3], lit));     // moved by one bar width
+        CHECK(close(y[4], {255, 128, 128}));          // and visible on a sprite over the bar
+        y = rays(0.51953f, 0.70703f, true);           // from the right-hand corner
+        CHECK(y[0] == black && y[1] == black && y[2] == black && close(y[3], lit));
+        y = rays(0.1f, 0.3f, false);                  // another part of the texture is not moved
+        CHECK(y[0] == black && close(y[2], lit) && y[3] == black);
+
+        // Rain: one triangle list over the whole screen, behind or in front of
+        // the sprite.
+        ID3D11ShaderResourceView* rainTexture = Texture(512, 512, 0x80ffffff);
+        auto rain = [&](bool behind) {
+            float drops[54];
+            const int order[6]{0, 1, 2, 2, 1, 3};
+            for (int i = 0; i < 6; ++i) std::memcpy(drops + i * 9, data + order[i] * 9, 9 * sizeof(float));
+            const float black4[4]{0, 0, 0, 1};
+            const D3D11_VIEWPORT viewport{0, 0, W, H, 0, 1};
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            CHECK(SUCCEEDED(deferred->Map(effectVb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)));
+            std::memcpy(mapped.pData, drops, sizeof(drops));
+            deferred->Unmap(effectVb, 0);
+            deferred->ClearRenderTargetView(targetView, black4);
+            deferred->OMSetRenderTargets(1, &targetView, nullptr);
+            deferred->RSSetViewports(1, &viewport);
+            deferred->RSSetState(renderer->rasterizerState_);
+            deferred->OMSetBlendState(renderer->blendState_, nullptr, 0xffffffff);
+            deferred->OMSetDepthStencilState(renderer->depthState_, 0);
+            deferred->PSSetSamplers(0, 1, &renderer->sampler_);
+            deferred->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            for (bool drawRain : {behind, !behind}) {
+                const UINT stride = drawRain ? 36 : 8, offset = 0;
+                deferred->PSSetShaderResources(0, 1, drawRain ? &rainTexture : &sprite);
+                deferred->IASetInputLayout(drawRain ? plainLayout : layout);
+                deferred->IASetVertexBuffers(0, 1, drawRain ? &effectVb : &vb, &stride, &offset);
+                deferred->IASetIndexBuffer(ib, DXGI_FORMAT_R16_UINT, 0);
+                deferred->VSSetShader(drawRain ? plainVs : vs, nullptr, 0);
+                deferred->PSSetShader(drawRain ? plainPs : ps, nullptr, 0);
+                if (drawRain) deferred->Draw(6, 0);
+                else deferred->DrawIndexed(6, 0, 4);
+            }
+            ID3D11CommandList* list = nullptr;
+            CHECK(SUCCEEDED(deferred->FinishCommandList(FALSE, &list)));
+            immediate->ExecuteCommandList(list, FALSE);
+            list->Release();
+            g_backgroundCleared.store(false); g_lastBackgroundAdjusted.store(false);
+            g_messageUiSeen.store(false); g_frameBackgroundVertexShader.store(nullptr);
+            immediate->CopyResource(readback, target);
+            D3D11_MAPPED_SUBRESOURCE read{};
+            CHECK(SUCCEEDED(immediate->Map(readback, 0, D3D11_MAP_READ, 0, &read)));
+            auto at = [&](UINT x) {
+                const auto* p = static_cast<const BYTE*>(read.pData) + 540 * read.RowPitch + x * 4;
+                return Pixel{p[0], p[1], p[2]};
+            };
+            // Empty bar, sprite over the bar, picture, other bar.
+            std::array<Pixel, 4> out{at(40), at(160), at(1300), at(1850)};
+            immediate->Unmap(readback, 0);
+            for (auto& p : out) std::printf("[%d,%d,%d] ", p[0], p[1], p[2]);
+            std::puts("(rain)");
+            return out;
+        };
+        auto w = rain(true);
+        CHECK(w[0] == black && w[3] == black && close(w[1], {255, 0, 0}) && close(w[2], lit));
+        w = rain(false);
+        CHECK(w[0] == black && w[3] == black && close(w[1], {255, 128, 128}) && close(w[2], lit));
+
         // First frame teaches the panel's shaders.
         flashback(vignette);
         auto f = flashback(vignette);

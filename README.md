@@ -119,7 +119,8 @@ ADV panel in both games, not NVL or other UI artwork.
 character art by allowing sprites to extend over the black side regions.
 Disabling it will hide part of the characters so I recommend to leave it on.
 Full-screen colour filters used by some scenes stay inside the 4:3 image: the
-bars remain black, while sprite parts over them keep the filter's tint.
+bars remain black, while sprite parts over them keep the filter's tint. Rain
+and sun rays are kept off the bars too.
 
 ## Voiced text speed
 

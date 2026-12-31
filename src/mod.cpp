@@ -196,6 +196,7 @@ std::atomic<ID3D11PixelShader*> g_barMaskPixelShader{nullptr};
 std::atomic<ID3D11BlendState*> g_barBlendState{nullptr};
 std::atomic<ID3D11DepthStencilState*> g_barDepthState{nullptr};
 std::atomic<ID3D11RasterizerState*> g_barRasterizerState{nullptr};
+std::atomic<ID3D11GeometryShader*> g_lightRayGeometryShader{nullptr};
 std::atomic<ID3D11GeometryShader*> g_pictureOverlayGeometryShader{nullptr};
 std::atomic<ID3D11SamplerState*> g_clampSampler{nullptr};
 // Identity only: the engine's ordinary textured-quad shaders, learned from the
@@ -1934,6 +1935,37 @@ bool IsStoryFill(ID3D11DeviceContext* context, UINT vertexCount, D3D11_PRIMITIVE
     return stride == 28;
 }
 
+// Sun rays: rotated quads from a 512x923 effect texture, placed from the corner
+// of the 16:9 screen. May's NVL panel shares these dimensions, so NVL pages keep
+// their existing handling. LightRayGS picks the rays out by texture region.
+bool IsLightRayDraw(ID3D11DeviceContext* context, UINT vertexCount, D3D11_PRIMITIVE_TOPOLOGY topology) {
+    if (!StoryEffectPossible(vertexCount, topology) || g_engineNvlLayout.load() ||
+        TextureWidth(0).load() != 512 || TextureHeight(0).load() != 923) return false;
+    ID3D11Buffer* vertexBuffer = nullptr;
+    ID3D11GeometryShader* geometryShader = nullptr;
+    UINT stride = 0, offset = 0;
+    context->IAGetVertexBuffers(0, 1, &vertexBuffer, &stride, &offset);
+    context->GSGetShader(&geometryShader, nullptr, nullptr);
+    const bool plain = stride == 36 && !geometryShader;
+    SafeRelease(vertexBuffer);
+    SafeRelease(geometryShader);
+    return plain;
+}
+
+// Falling rain: the engine batches every drop into one triangle list from a
+// 512x512 particle texture. It is drawn before or after the sprites.
+bool IsWeatherDraw(ID3D11DeviceContext* context, UINT vertexCount, D3D11_PRIMITIVE_TOPOLOGY topology) {
+    if (g_internalDraw || static_cast<AspectMode>(g_aspectMode.load()) != AspectMode::Pillarbox ||
+        !vertexCount || vertexCount % 6 != 0 || topology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST ||
+        TextureWidth(0).load() != 512 || TextureHeight(0).load() != 512 ||
+        !StoryPillarboxActive() || g_systemUiSeen.load() || !StoryGameModuleLoaded()) return false;
+    ID3D11Buffer* vertexBuffer = nullptr;
+    UINT stride = 0, offset = 0;
+    context->IAGetVertexBuffers(0, 1, &vertexBuffer, &stride, &offset);
+    SafeRelease(vertexBuffer);
+    return stride == 36;
+}
+
 // Diagnostic: one line whenever the sequence of story draws differs from the
 // previous frame, so a single bad transition frame can be identified.
 std::mutex g_drawTraceMutex;
@@ -1950,7 +1982,7 @@ void TraceStoryDraw(ID3D11DeviceContext* context, char call, UINT count, const c
     SafeRelease(vertexBuffer);
     if (width == 4096 && height == 7546 && stride != 28) return; // Glyphs change with every line.
     char entry[80];
-    std::snprintf(entry, sizeof(entry), " %c%u/%u:%ux%u%s", call, call == 'I' && count != 6 ? 0 : count,
+    std::snprintf(entry, sizeof(entry), " %c%u/%u:%ux%u%s", call, (call == 'I' && count != 6) || (call == 'D' && count > 6) ? 0 : count,
                   stride, width, height, handling);
     std::lock_guard<std::mutex> lock(g_drawTraceMutex);
     if (g_drawTrace.size() < 700) g_drawTrace += entry;
@@ -1991,6 +2023,9 @@ void STDMETHODCALLTYPE HookDraw(ID3D11DeviceContext* context, UINT vertexCount, 
     if (!g_internalDraw) LogBackgroundMotionGeometry(context, vertexCount, startVertex, topology);
     D3D11_VIEWPORT viewport{};
     const bool solidFill = IsStoryFill(context, vertexCount, topology);
+    const bool lightRay = !solidFill && g_lightRayGeometryShader.load() &&
+                          IsLightRayDraw(context, vertexCount, topology);
+    const bool weather = IsWeatherDraw(context, vertexCount, topology);
     const bool flatStoryBackground = !solidFill && BeginFlatStoryBackgroundCorrection(
         context, vertexCount, topology, viewport);
     const bool alreadyFramedBackground = AlreadyFramedBackgroundQuad(context, vertexCount, startVertex, topology) ||
@@ -2025,7 +2060,7 @@ void STDMETHODCALLTYPE HookDraw(ID3D11DeviceContext* context, UINT vertexCount, 
     const bool corrected = backgroundCorrected || uiCorrected || pictureConfined;
     TraceStoryDraw(context, 'D', vertexCount, solidFill ? "=fill" : flatStoryBackground ? "=flat" :
         pictureOverlay ? "=overlay" : pictureConfined ? "=picture" : backgroundCorrected ? "=bg" :
-        uiCorrected ? "=ui" : alreadyFramedBackground ? "=framed" : "");
+        uiCorrected ? "=ui" : lightRay ? "=ray" : weather ? "=weather" : alreadyFramedBackground ? "=framed" : "");
     ContextHooks* hooks = FindContextHooks(context);
     if (!hooks || !hooks->draw) return;
     TextboxStyleScope textboxStyle(context, IsAdvTextboxAtlasDraw(context, vertexCount));
@@ -2098,6 +2133,7 @@ void STDMETHODCALLTYPE HookDraw(ID3D11DeviceContext* context, UINT vertexCount, 
         }
     }
     if (pictureOverlay) replacementGeometryShader = g_pictureOverlayGeometryShader.load(std::memory_order_acquire);
+    else if (lightRay) replacementGeometryShader = g_lightRayGeometryShader.load(std::memory_order_acquire);
     else if (pictureConfined) replacementGeometryShader = g_backgroundMotionGeometryShader.load(std::memory_order_acquire);
     ID3D11SamplerState* originalSampler = nullptr;
     if (pictureOverlay) {
@@ -2141,7 +2177,7 @@ void STDMETHODCALLTYPE HookDraw(ID3D11DeviceContext* context, UINT vertexCount, 
         SafeRelease(originalSampler);
     }
     if (corrected) hooks->rsSetViewports(context, 1, &viewport);
-    else if (pictureOverlay || solidFill) KeepFilterOffBars(context, hooks, 0, 0, 0, true);
+    else if (pictureOverlay || solidFill || lightRay || weather) KeepFilterOffBars(context, hooks, 0, 0, 0, true);
     if (g_nativeWindows) HookContext(context);
 }
 
@@ -2415,10 +2451,12 @@ public:
         SafeRelease(panelView_);
         SafeRelease(panelTexture_);
         SafeRelease(constantBuffer_);
+        g_lightRayGeometryShader.store(nullptr, std::memory_order_release);
         g_pictureOverlayGeometryShader.store(nullptr, std::memory_order_release);
         g_clampSampler.store(nullptr, std::memory_order_release);
         g_plainQuadVertexShader.store(nullptr);
         g_plainQuadPixelShader.store(nullptr);
+        SafeRelease(lightRayGeometryShader_);
         SafeRelease(pictureOverlayGeometryShader_);
         SafeRelease(sampler_);
         g_barMaskPixelShader.store(nullptr, std::memory_order_release);
@@ -2652,6 +2690,24 @@ void BackgroundMotionGS(triangle Output input[3], inout TriangleStream<Output> s
         Output o = input[i];
         if (uvCropped) o.uv.y = 0.5 + (o.uv.y - 0.5) * (4.0 / 3.0) + uvShiftY;
         else if (geometryCropped) o.position.y *= 0.75;
+        stream.Append(o);
+    }
+}
+[maxvertexcount(3)]
+void LightRayGS(triangle Output input[3], inout TriangleStream<Output> stream) {
+    // Rays fall from beyond a corner of the 16:9 screen. Move them inward by
+    // the width of a bar so they fall from the same corner of the 4:3 picture.
+    // Size and angle stay as authored. Other parts of the texture are kept.
+    float2 uvMin = min(input[0].uv, min(input[1].uv, input[2].uv));
+    float2 uvMax = max(input[0].uv, max(input[1].uv, input[2].uv));
+    bool ray = uvMin.x > 0.51 && uvMax.x < 0.715 && uvMax.y - uvMin.y > 0.9;
+    Output top = input[0];
+    if (input[1].uv.y < top.uv.y) top = input[1];
+    if (input[2].uv.y < top.uv.y) top = input[2];
+    float shift = ray ? (top.position.x < 0.0 ? 0.25 : -0.25) : 0.0;
+    [unroll] for (uint i = 0; i < 3; ++i) {
+        Output o = input[i];
+        o.position.x += shift * o.position.w;
         stream.Append(o);
     }
 }
@@ -2893,6 +2949,11 @@ float4 TextboxPS(Output input) : SV_Target {
         if (SUCCEEDED(result) && CompileShader(shaderSource, "BarMaskPS", "ps_4_0", &barMaskPs))
             device_->CreatePixelShader(barMaskPs->GetBufferPointer(), barMaskPs->GetBufferSize(), nullptr, &barMaskPixelShader_);
         SafeRelease(barMaskPs);
+        ID3DBlob* lightRayGs = nullptr;
+        if (SUCCEEDED(result) && CompileShader(shaderSource, "LightRayGS", "gs_4_0", &lightRayGs))
+            device_->CreateGeometryShader(lightRayGs->GetBufferPointer(), lightRayGs->GetBufferSize(), nullptr, &lightRayGeometryShader_);
+        SafeRelease(lightRayGs);
+        Log("Light ray geometry shader ready=%d", lightRayGeometryShader_ != nullptr);
         ID3DBlob* pictureOverlayGs = nullptr;
         if (SUCCEEDED(result) && CompileShader(shaderSource, "PictureOverlayGS", "gs_4_0", &pictureOverlayGs))
             device_->CreateGeometryShader(pictureOverlayGs->GetBufferPointer(), pictureOverlayGs->GetBufferSize(), nullptr, &pictureOverlayGeometryShader_);
@@ -2985,6 +3046,7 @@ float4 TextboxPS(Output input) : SV_Target {
         g_barRasterizerState.store(rasterizerState_, std::memory_order_release);
         g_barMaskPixelShader.store(barMaskPixelShader_, std::memory_order_release);
         g_clampSampler.store(sampler_, std::memory_order_release);
+        g_lightRayGeometryShader.store(lightRayGeometryShader_, std::memory_order_release);
         g_pictureOverlayGeometryShader.store(pictureOverlayGeometryShader_, std::memory_order_release);
         return CreatePanelResources();
     }
@@ -3090,7 +3152,7 @@ float4 TextboxPS(Output input) : SV_Target {
                                     DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                                     CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
         HGDIOBJ oldFont = SelectObject(panelDc_, titleFont);
-        TextOutW(panelDc_, 24, 18, L"My Merry May Fix 1.0.6", 22);
+        TextOutW(panelDc_, 24, 18, L"My Merry May Fix 1.0.7", 22);
         SelectObject(panelDc_, bodyFont);
 
         wchar_t line[256]{};
@@ -3226,6 +3288,7 @@ float4 TextboxPS(Output input) : SV_Target {
     ID3D11PixelShader* textboxPixelShader_ = nullptr;
     ID3D11PixelShader* flatStoryPixelShader_ = nullptr;
     ID3D11PixelShader* barMaskPixelShader_ = nullptr;
+    ID3D11GeometryShader* lightRayGeometryShader_ = nullptr;
     ID3D11GeometryShader* pictureOverlayGeometryShader_ = nullptr;
     ID3D11Buffer* constantBuffer_ = nullptr;
     ID3D11Buffer* textboxStyleBuffer_ = nullptr;
@@ -3987,7 +4050,7 @@ void PatchLoadedModules() {
 }
 
 DWORD WINAPI InitializationThread(void*) {
-    Log("MyMerryMayFix starting: version 1.0.6, build 57 (2026-10-18); native-Windows=%d", g_nativeWindows);
+    Log("MyMerryMayFix starting: version 1.0.7, build 58 (2026-12-31); native-Windows=%d", g_nativeWindows);
     LogDisplaySnapshot("startup", nullptr);
     // Keep polling because the launcher loads the selected Master DLL after this
     // proxy may already have been initialized.
